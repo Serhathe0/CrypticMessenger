@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Şifreli Grup Sohbeti (AES-GCM)</title>
+  <style>
+    :root { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial; }
+    body { max-width: 760px; margin: 24px auto; padding: 0 16px; }
+    h1 { font-size: 20px; margin: 0 0 8px; }
+    .card { border: 1px solid #ddd; border-radius: 12px; padding: 16px; box-shadow: 0 2px 6px rgba(0,0,0,.04); }
+    .row { display: flex; gap: 8px; margin-top: 12px; }
+    input[type="text"] { flex: 1; padding: 12px; border: 1px solid #ccc; border-radius: 10px; outline: none; }
+    button { padding: 12px 16px; border: 0; border-radius: 10px; cursor: pointer; }
+    button.send { background: #111; color: #fff; }
+    ul { list-style: none; padding: 0; margin: 16px 0 0; }
+    li.msg { padding: 10px 12px; border: 1px solid #eee; border-radius: 10px; margin-bottom: 8px; display: grid; gap: 4px; }
+    .meta { color: #666; font-size: 12px; display: flex; gap: 12px; align-items: center; }
+    .id { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .ttl { padding: 2px 8px; border-radius: 999px; background: #f3f3f3; }
+    .deleted { opacity: .55; text-decoration: line-through; }
+    .status { font-size: 12px; color: #555; margin-top: 8px; }
+    .error { color: #b00020; }
+    .ok { color: #0a7f2e; }
+  </style>
+</head>
+<body>
+  <h1>Şifreli Grup Sohbeti (AES-GCM)</h1>
+  <div class="card">
+    <div class="status" id="status">Bağlanıyor…</div>
+
+    <ul id="messages"></ul>
+
+    <div class="row">
+      <input id="input" type="text" placeholder="Mesaj yaz ve Enter’a bas" />
+      <button class="send" id="sendBtn">Gönder</button>
+    </div>
+  </div>
+
+  <script>
+    // === AYARLAR ===
+    // Sunucudaki CryptoUtil ile aynı sabit key (DEMO amaçlı). Prod'da güvenli şekilde dağıtın!
+    const KEY_STRING = "1234567890123456"; // 16 byte (AES-128)
+    const WS_URL = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws/chat";
+    // Eğer dosyayı file:// olarak açıyorsan ve Spring'i 8080’de çalıştırıyorsan:
+    // const WS_URL = "ws://localhost:8080/ws/chat";
+
+    // === YARDIMCILAR ===
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+    function base64ToBytes(b64) {
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return bytes;
+    }
+    function formatCountdown(ms) {
+      if (ms <= 0) return "0s";
+      const s = Math.floor(ms / 1000);
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      return m > 0 ? `${m}m ${r}s` : `${r}s`;
+    }
+
+    // === AES-GCM KEY ===
+    let aesKey;
+    async function importKeyFromString(str) {
+      // Bu string *ham byte* olarak kullanılıyor (UTF-8).
+      const raw = enc.encode(str);
+      return crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt","decrypt"]);
+    }
+
+    async function decryptGCM(ivB64, cipherB64) {
+      const iv = base64ToBytes(ivB64);
+      const ct = base64ToBytes(cipherB64);
+      const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, aesKey, ct);
+      return dec.decode(pt);
+    }
+
+    // === UI ===
+    const $status = document.getElementById("status");
+    const $ul = document.getElementById("messages");
+    const $input = document.getElementById("input");
+    const $send = document.getElementById("sendBtn");
+    const timers = new Map(); // id -> interval
+
+    function addMessageRow({ id, text, expiresAtIso }) {
+      const li = document.createElement("li");
+      li.className = "msg";
+      li.id = `msg-${id}`;
+
+      const content = document.createElement("div");
+      content.textContent = text;
+
+      const meta = document.createElement("div");
+      meta.className = "meta";
+
+      const idSpan = document.createElement("span");
+      idSpan.className = "id";
+      idSpan.textContent = id.slice(0, 8) + "…";
+
+      const ttl = document.createElement("span");
+      ttl.className = "ttl";
+      ttl.dataset.expiresAt = expiresAtIso;
+
+      meta.appendChild(idSpan);
+      meta.appendChild(ttl);
+
+      li.appendChild(content);
+      li.appendChild(meta);
+      $ul.prepend(li);
+
+      // per-second countdown
+      function tick() {
+        const exp = new Date(ttl.dataset.expiresAt).getTime();
+        const left = exp - Date.now();
+        ttl.textContent = "Silinecek: " + formatCountdown(left);
+        if (left <= 0) {
+          clearInterval(timers.get(id));
+          timers.delete(id);
+          li.classList.add("deleted");
+          ttl.textContent = "Silindi (client)";
+        }
+      }
+      tick();
+      const intId = setInterval(tick, 1000);
+      timers.set(id, intId);
+    }
+
+    function markDeleted(id) {
+      const li = document.getElementById(`msg-${id}`);
+      if (li) {
+        li.classList.add("deleted");
+        const ttl = li.querySelector(".ttl");
+        if (ttl) ttl.textContent = "Silindi (server)";
+        const intId = timers.get(id);
+        if (intId) { clearInterval(intId); timers.delete(id); }
+      }
+    }
+
+    // === WEBSOCKET ===
+    let ws;
+    function connect() {
+      ws = new WebSocket(WS_URL);
+      ws.onopen = () => {
+        $status.textContent = "Bağlandı ✅";
+        $status.className = "status ok";
+        $input.focus();
+      };
+      ws.onclose = () => {
+        $status.textContent = "Bağlantı kapalı. 3 sn sonra tekrar deneniyor…";
+        $status.className = "status";
+        setTimeout(connect, 3000);
+      };
+      ws.onerror = () => {
+        $status.textContent = "Hata: WebSocket erişilemiyor.";
+        $status.className = "status error";
+      };
+      ws.onmessage = async (e) => {
+        try {
+          const data = JSON.parse(e.data);
+          if (data.deleted) {
+            markDeleted(data.deleted);
+            return;
+          }
+          // data: { id, iv, cipher, expiresAt }
+          const text = await decryptGCM(data.iv, data.cipher);
+          addMessageRow({ id: data.id, text, expiresAtIso: data.expiresAt });
+        } catch (err) {
+          // muhtemelen düz metin/JSON dışı bir şey geldiyse
+          console.warn("Çözülemedi / Beklenmeyen veri:", e.data);
+        }
+      };
+    }
+
+    // === GÖNDERME ===
+    function sendCurrent() {
+      const v = $input.value.trim();
+      if (!v || ws.readyState !== WebSocket.OPEN) return;
+      // Sunucu şu an düz metin bekliyor (server şifreliyor ve yayınlıyor)
+      ws.send(v);
+      $input.value = "";
+    }
+    $send.addEventListener("click", sendCurrent);
+    $input.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") sendCurrent();
+    });
+
+    // Başlat
+    (async function boot() {
+      aesKey = await importKeyFromString(KEY_STRING);
+      connect();
+    })();
+  </script>
+</body>
+</html>
